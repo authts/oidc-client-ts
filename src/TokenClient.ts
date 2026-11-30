@@ -238,7 +238,9 @@ export class TokenClient {
                 params.set(key, value);
             }
         }
-        const basicAuth = await this._applyClientAuthentication(params, url, this._settings.client_id, this._settings.client_secret);
+        // the revocation endpoint is not an accepted client assertion audience on all servers (e.g. Keycloak), the issuer is
+        const audience = this._settings.client_authentication === "client_secret_jwt" ? await this._metadataService.getIssuer() : url;
+        const basicAuth = await this._applyClientAuthentication(params, audience, this._settings.client_id, this._settings.client_secret);
 
         await this._jsonService.postForm(url, { body: params, basicAuth, timeoutInSeconds: this._settings.requestTimeoutInSeconds });
         logger.debug("got response");
@@ -257,9 +259,10 @@ export class TokenClient {
     /**
      * Applies the configured `client_authentication` to the request params.
      *
+     * @param audience - the `aud` of the client assertion when `client_secret_jwt` is used
      * @returns the basic auth value when `client_secret_basic` is used, otherwise undefined
      */
-    private async _applyClientAuthentication(params: URLSearchParams, url: string, client_id: string, client_secret?: string): Promise<string | undefined> {
+    private async _applyClientAuthentication(params: URLSearchParams, audience: string, client_id: string, client_secret?: string): Promise<string | undefined> {
         switch (this._settings.client_authentication) {
             case "client_secret_basic":
                 return CryptoUtils.generateBasicAuth(client_id, client_secret!);
@@ -270,7 +273,7 @@ export class TokenClient {
                 }
                 break;
             case "client_secret_jwt": {
-                const clientAssertion = await CryptoUtils.generateClientAssertionJwt(client_id, client_secret!, url, this._settings.token_endpoint_auth_signing_alg);
+                const clientAssertion = await CryptoUtils.generateClientAssertionJwt(client_id, client_secret!, audience, this._settings.token_endpoint_auth_signing_alg);
                 params.append("client_id", client_id);
                 params.append("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer");
                 params.append("client_assertion", clientAssertion);

@@ -517,6 +517,8 @@ describe("TokenClient", () => {
             subject = new TokenClient(new OidcClientSettingsStore(settings), metadataService);
             vi.spyOn(subject["_metadataService"], "getRevocationEndpoint")
                 .mockResolvedValue("http://sts/revoke_endpoint");
+            vi.spyOn(subject["_metadataService"], "getIssuer")
+                .mockResolvedValue("http://sts");
             vi.spyOn(CryptoUtils, "generateClientAssertionJwt")
                 .mockResolvedValue("assertion");
             const postFormMock = vi.spyOn(subject["_jsonService"], "postForm")
@@ -526,6 +528,8 @@ describe("TokenClient", () => {
             await subject.revoke({ token: "token", token_type_hint: "access_token" });
 
             // assert
+            expect(CryptoUtils.generateClientAssertionJwt).toHaveBeenCalledWith("client_id", "client_secret", "http://sts", "HS256");
+            expect(postFormMock).toHaveBeenCalledWith("http://sts/revoke_endpoint", expect.anything());
             const options = postFormMock.mock.calls[0][1];
             expect(options.basicAuth).toBeUndefined();
             const body = options.body;
