@@ -133,4 +133,40 @@ describe("CryptoUtils", () => {
             expect(verifiedResult.payload.nonce).toEqual(nonce);
         });
     });
+
+    describe("generateBasicAuth", () => {
+        const decode = (value: string) => Buffer.from(value, "base64").toString("utf-8");
+
+        it("should leave plain values unchanged", () => {
+            // act
+            const result = CryptoUtils.generateBasicAuth("client_id", "client_secret");
+
+            // assert
+            expect(decode(result)).toEqual("client_id:client_secret");
+        });
+
+        it("should form-urlencode special characters per RFC 6749 section 2.3.1", () => {
+            // act
+            const result = CryptoUtils.generateBasicAuth("my:id", "p@ss:w%rd +/&=");
+
+            // assert
+            expect(decode(result)).toEqual("my%3Aid:p%40ss%3Aw%25rd+%2B%2F%26%3D");
+        });
+
+        it("should encode spaces as plus signs", () => {
+            // act
+            const result = CryptoUtils.generateBasicAuth("client id", "secret value");
+
+            // assert
+            expect(decode(result)).toEqual("client+id:secret+value");
+        });
+
+        it("should percent-encode non-ASCII characters as UTF-8", () => {
+            // act
+            const result = CryptoUtils.generateBasicAuth("cliént", "sécrèt€");
+
+            // assert
+            expect(decode(result)).toEqual("cli%C3%A9nt:s%C3%A9cr%C3%A8t%E2%82%AC");
+        });
+    });
 });

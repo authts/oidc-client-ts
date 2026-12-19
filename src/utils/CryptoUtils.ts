@@ -64,11 +64,15 @@ export class CryptoUtils {
     }
 
     /**
-     * Generates a base64-encoded string for a basic auth header
+     * Generates a base64-encoded string for a basic auth header.
+     *
+     * Per RFC 6749 section 2.3.1, the client id and secret are first encoded
+     * with the application/x-www-form-urlencoded algorithm, then joined with ":".
      */
     public static generateBasicAuth(client_id: string, client_secret: string): string {
+        const formEncode = (value: string): string => new URLSearchParams({ v: value }).toString().slice(2);
         const encoder = new TextEncoder();
-        const data = encoder.encode([client_id, client_secret].join(":"));
+        const data = encoder.encode([client_id, client_secret].map(formEncode).join(":"));
         return toBase64(data);
     }
 
