@@ -292,4 +292,20 @@ export interface OidcMetadata {
      * @see https://datatracker.ietf.org/doc/html/rfc8414
      */
     code_challenge_methods_supported: string[];
+
+    /**
+     * OPTIONAL. The URL of the pushed authorization request endpoint at which a client can post an authorization
+     * request to exchange for a `request_uri` value usable at the authorization server.
+     *
+     * @see https://datatracker.ietf.org/doc/html/rfc9126#section-5
+     */
+    pushed_authorization_request_endpoint?: string;
+
+    /**
+     * OPTIONAL. Boolean parameter indicating whether the authorization server accepts authorization request data
+     * only via PAR. If omitted, the default value is `false`.
+     *
+     * @see https://datatracker.ietf.org/doc/html/rfc9126#section-5
+     */
+    require_pushed_authorization_requests?: boolean;
 }

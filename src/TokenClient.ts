@@ -64,6 +64,23 @@ export interface RevokeArgs {
 /**
  * @internal
  */
+export interface PushedAuthorizationResponse {
+    request_uri: string;
+    expires_in: number;
+}
+
+/**
+ * @internal
+ */
+export interface PushAuthorizationRequestOpts {
+    extraHeaders?: Record<string, ExtraHeader>;
+    onDpopNonce?: (nonce: string) => void | Promise<void>;
+    handleDpopNonce?: boolean;
+}
+
+/**
+ * @internal
+ */
 export class TokenClient {
     private readonly _logger = new Logger("TokenClient");
     private readonly _jsonService;
@@ -110,35 +127,10 @@ export class TokenClient {
             }
         }
 
-        // Validate client_secret if required before making any external calls
-        if ((this._settings.client_authentication === "client_secret_basic" ||
-             this._settings.client_authentication === "client_secret_jwt") &&
-            (client_secret === undefined || client_secret === null)) {
-            logger.throw(new Error("A client_secret is required"));
-            // eslint-disable-next-line @typescript-eslint/only-throw-error
-            throw null; // https://github.com/microsoft/TypeScript/issues/46972
-        }
+        this._validateClientSecret(client_secret, logger);
 
-        let basicAuth: string | undefined;
         const url = await this._metadataService.getTokenEndpoint(false);
-        switch (this._settings.client_authentication) {
-            case "client_secret_basic":
-                basicAuth = CryptoUtils.generateBasicAuth(client_id, client_secret!);
-                break;
-            case "client_secret_post":
-                params.append("client_id", client_id);
-                if (client_secret) {
-                    params.append("client_secret", client_secret);
-                }
-                break;
-            case "client_secret_jwt": {
-                const clientAssertion = await CryptoUtils.generateClientAssertionJwt(client_id, client_secret!, url, this._settings.token_endpoint_auth_signing_alg);
-                params.append("client_id", client_id);
-                params.append("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer");
-                params.append("client_assertion", clientAssertion);
-                break;
-            }
-        }
+        const basicAuth = await this._applyClientAuthentication(params, client_id, client_secret, url);
         logger.debug("got token endpoint");
 
         const response = await this._jsonService.postForm(url, {
@@ -182,35 +174,10 @@ export class TokenClient {
             }
         }
 
-        // Validate client_secret if required before making any external calls
-        if ((this._settings.client_authentication === "client_secret_basic" ||
-             this._settings.client_authentication === "client_secret_jwt") &&
-            (client_secret === undefined || client_secret === null)) {
-            logger.throw(new Error("A client_secret is required"));
-            // eslint-disable-next-line @typescript-eslint/only-throw-error
-            throw null; // https://github.com/microsoft/TypeScript/issues/46972
-        }
+        this._validateClientSecret(client_secret, logger);
 
-        let basicAuth: string | undefined;
         const url = await this._metadataService.getTokenEndpoint(false);
-        switch (this._settings.client_authentication) {
-            case "client_secret_basic":
-                basicAuth = CryptoUtils.generateBasicAuth(client_id, client_secret!);
-                break;
-            case "client_secret_post":
-                params.append("client_id", client_id);
-                if (client_secret) {
-                    params.append("client_secret", client_secret);
-                }
-                break;
-            case "client_secret_jwt": {
-                const clientAssertion = await CryptoUtils.generateClientAssertionJwt(client_id, client_secret!, url, this._settings.token_endpoint_auth_signing_alg);
-                params.append("client_id", client_id);
-                params.append("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer");
-                params.append("client_assertion", clientAssertion);
-                break;
-            }
-        }
+        const basicAuth = await this._applyClientAuthentication(params, client_id, client_secret, url);
         logger.debug("got token endpoint");
 
         const response = await this._jsonService.postForm(url, { body: params, basicAuth, timeoutInSeconds: this._settings.requestTimeoutInSeconds, initCredentials: this._settings.fetchRequestCredentials });
@@ -250,35 +217,10 @@ export class TokenClient {
             }
         }
 
-        // Validate client_secret if required before making any external calls
-        if ((this._settings.client_authentication === "client_secret_basic" ||
-             this._settings.client_authentication === "client_secret_jwt") &&
-            (client_secret === undefined || client_secret === null)) {
-            logger.throw(new Error("A client_secret is required"));
-            // eslint-disable-next-line @typescript-eslint/only-throw-error
-            throw null; // https://github.com/microsoft/TypeScript/issues/46972
-        }
+        this._validateClientSecret(client_secret, logger);
 
-        let basicAuth: string | undefined;
         const url = await this._metadataService.getTokenEndpoint(false);
-        switch (this._settings.client_authentication) {
-            case "client_secret_basic":
-                basicAuth = CryptoUtils.generateBasicAuth(client_id, client_secret!);
-                break;
-            case "client_secret_post":
-                params.append("client_id", client_id);
-                if (client_secret) {
-                    params.append("client_secret", client_secret);
-                }
-                break;
-            case "client_secret_jwt": {
-                const clientAssertion = await CryptoUtils.generateClientAssertionJwt(client_id, client_secret!, url, this._settings.token_endpoint_auth_signing_alg);
-                params.append("client_id", client_id);
-                params.append("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer");
-                params.append("client_assertion", clientAssertion);
-                break;
-            }
-        }
+        const basicAuth = await this._applyClientAuthentication(params, client_id, client_secret, url);
         logger.debug("got token endpoint");
 
         const response = await this._jsonService.postForm(url, { body: params, basicAuth, timeoutInSeconds, initCredentials: this._settings.fetchRequestCredentials, extraHeaders });
@@ -315,5 +257,128 @@ export class TokenClient {
 
         await this._jsonService.postForm(url, { body: params, timeoutInSeconds: this._settings.requestTimeoutInSeconds });
         logger.debug("got response");
+    }
+
+    /**
+     * Push authorization request parameters to the authorization server.
+     *
+     * @see https://datatracker.ietf.org/doc/html/rfc9126
+     */
+    public async pushAuthorizationRequest(
+        params: URLSearchParams,
+        {
+            extraHeaders,
+            onDpopNonce,
+            handleDpopNonce = Boolean(this._settings.dpop?.store),
+        }: PushAuthorizationRequestOpts = {},
+    ): Promise<PushedAuthorizationResponse> {
+        const logger = this._logger.create("pushAuthorizationRequest");
+        const body = new URLSearchParams(params);
+        const client_id = body.get("client_id") || this._settings.client_id;
+        const client_secret = this._settings.client_secret;
+
+        if (!client_id) {
+            logger.throw(new Error("A client_id is required"));
+        }
+        if (body.has("request_uri")) {
+            logger.throw(new Error("request_uri must not be sent in a pushed authorization request"));
+        }
+
+        this._validateClientSecret(client_secret, logger);
+
+        const url = await this._metadataService.getPushedAuthorizationRequestEndpoint();
+        if (!url) {
+            logger.throw(new Error("No pushed_authorization_request_endpoint configured"));
+            // eslint-disable-next-line @typescript-eslint/only-throw-error
+            throw null; // https://github.com/microsoft/TypeScript/issues/46972
+        }
+
+        const basicAuth = await this._applyClientAuthentication(body, client_id, client_secret, url, true);
+        logger.debug("got pushed authorization request endpoint");
+
+        const response = await this._jsonService.postForm(url, {
+            body,
+            basicAuth,
+            timeoutInSeconds: this._settings.requestTimeoutInSeconds,
+            initCredentials: this._settings.fetchRequestCredentials,
+            extraHeaders,
+            onDpopNonce,
+            handleDpopNonce,
+        });
+        logger.debug("got response");
+
+        if (!response || typeof response !== "object" || Array.isArray(response)) {
+            logger.throw(new Error("Invalid pushed authorization response: response must be a JSON object"));
+            // eslint-disable-next-line @typescript-eslint/only-throw-error
+            throw null;
+        }
+
+        const { request_uri, expires_in } = response;
+        if (typeof request_uri !== "string" || request_uri.trim().length === 0) {
+            logger.throw(new Error("Invalid pushed authorization response: missing or empty request_uri"));
+            // eslint-disable-next-line @typescript-eslint/only-throw-error
+            throw null;
+        }
+        if (typeof expires_in !== "number" || !Number.isInteger(expires_in) || expires_in <= 0) {
+            logger.throw(new Error("Invalid pushed authorization response: expires_in must be a positive integer"));
+            // eslint-disable-next-line @typescript-eslint/only-throw-error
+            throw null;
+        }
+
+        return {
+            request_uri,
+            expires_in,
+        };
+    }
+
+    private _validateClientSecret(client_secret: string | undefined, logger: Logger): void {
+        if ((this._settings.client_authentication === "client_secret_basic" ||
+             this._settings.client_authentication === "client_secret_jwt") &&
+            (client_secret === undefined || client_secret === null)) {
+            logger.throw(new Error("A client_secret is required"));
+        }
+    }
+
+    private async _applyClientAuthentication(
+        params: URLSearchParams,
+        client_id: string,
+        client_secret: string | undefined,
+        endpointUrl: string,
+        keepClientIdInBody = false,
+    ): Promise<string | undefined> {
+        let basicAuth: string | undefined;
+        switch (this._settings.client_authentication) {
+            case "client_secret_basic":
+                basicAuth = CryptoUtils.generateBasicAuth(client_id, client_secret!);
+                if (keepClientIdInBody) {
+                    params.set("client_id", client_id);
+                    params.delete("client_secret");
+                }
+                break;
+            case "client_secret_post":
+                params.set("client_id", client_id);
+                if (client_secret) {
+                    params.set("client_secret", client_secret);
+                } else if (keepClientIdInBody) {
+                    params.delete("client_secret");
+                }
+                break;
+            case "client_secret_jwt": {
+                const clientAssertion = await CryptoUtils.generateClientAssertionJwt(
+                    client_id,
+                    client_secret!,
+                    endpointUrl,
+                    this._settings.token_endpoint_auth_signing_alg,
+                );
+                params.set("client_id", client_id);
+                params.set("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer");
+                params.set("client_assertion", clientAssertion);
+                if (keepClientIdInBody) {
+                    params.delete("client_secret");
+                }
+                break;
+            }
+        }
+        return basicAuth;
     }
 }

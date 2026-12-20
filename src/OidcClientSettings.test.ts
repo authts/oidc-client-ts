@@ -585,5 +585,39 @@ describe("OidcClientSettings", () => {
                 expect(subject.omitScopeWhenRequesting).toEqual(true);
             });
         });
+
+        describe("usePushedAuthorizationRequests", () => {
+            it("should default to undefined", () => {
+                // act
+                const subject = new OidcClientSettingsStore({
+                    authority: "authority",
+                    client_id: "client",
+                    redirect_uri: "redirect",
+                });
+
+                // assert
+                expect(subject.usePushedAuthorizationRequests).toBeUndefined();
+            });
+
+            it("should preserve explicit true and false", () => {
+                // act
+                const enabled = new OidcClientSettingsStore({
+                    authority: "authority",
+                    client_id: "client",
+                    redirect_uri: "redirect",
+                    usePushedAuthorizationRequests: true,
+                });
+                const disabled = new OidcClientSettingsStore({
+                    authority: "authority",
+                    client_id: "client",
+                    redirect_uri: "redirect",
+                    usePushedAuthorizationRequests: false,
+                });
+
+                // assert
+                expect(enabled.usePushedAuthorizationRequests).toBe(true);
+                expect(disabled.usePushedAuthorizationRequests).toBe(false);
+            });
+        });
     });
 });

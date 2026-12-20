@@ -106,6 +106,16 @@ export class MetadataService {
         return this._getMetadataProperty("jwks_uri", optional) as Promise<string | undefined>;
     }
 
+    public async getPushedAuthorizationRequestEndpoint(): Promise<string | undefined> {
+        const endpoint = await this._getMetadataProperty("pushed_authorization_request_endpoint", true);
+        return typeof endpoint === "string" && endpoint.trim().length > 0 ? endpoint : undefined;
+    }
+
+    public async getRequirePushedAuthorizationRequests(): Promise<boolean> {
+        const requirePar = await this._getMetadataProperty("require_pushed_authorization_requests", true);
+        return requirePar === true;
+    }
+
     protected async _getMetadataProperty(name: keyof OidcMetadata, optional=false): Promise<string | boolean | string[] | undefined> {
         const logger = this._logger.create(`_getMetadataProperty('${name}')`);
 

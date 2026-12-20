@@ -2,7 +2,7 @@
 // Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
 
 import { CryptoUtils, JwtUtils, URL_STATE_DELIMITER } from "./utils";
-import type { ErrorResponse } from "./errors";
+import { ErrorResponse } from "./errors";
 import type { JwtClaims } from "./Claims";
 import { OidcClient } from "./OidcClient";
 import { type ExtraHeader, type OidcClientSettings, OidcClientSettingsStore } from "./OidcClientSettings";
@@ -259,6 +259,422 @@ describe("OidcClient", () => {
 
             // assert
             expect(setMock).toHaveBeenCalled();
+        });
+
+        describe("pushed authorization requests (RFC 9126)", () => {
+            it.each([
+                {
+                    usePar: undefined,
+                    requirePar: false,
+                    parEndpoint: undefined,
+                    expected: "standard",
+                },
+                {
+                    usePar: undefined,
+                    requirePar: false,
+                    parEndpoint: "http://sts/par",
+                    expected: "standard",
+                },
+                {
+                    usePar: undefined,
+                    requirePar: true,
+                    parEndpoint: "http://sts/par",
+                    expected: "par",
+                },
+                {
+                    usePar: undefined,
+                    requirePar: true,
+                    parEndpoint: undefined,
+                    expected: "throw",
+                },
+                {
+                    usePar: true,
+                    requirePar: false,
+                    parEndpoint: "http://sts/par",
+                    expected: "par",
+                },
+                {
+                    usePar: true,
+                    requirePar: false,
+                    parEndpoint: undefined,
+                    expected: "throw",
+                },
+                {
+                    usePar: false,
+                    requirePar: false,
+                    parEndpoint: "http://sts/par",
+                    expected: "standard",
+                },
+                {
+                    usePar: false,
+                    requirePar: true,
+                    parEndpoint: "http://sts/par",
+                    expected: "throw",
+                },
+            ])("decision matrix: usePar=$usePar, requirePar=$requirePar, endpoint=$parEndpoint -> $expected", async ({
+                usePar,
+                requirePar,
+                parEndpoint,
+                expected,
+            }) => {
+                // arrange
+                vi.mocked(fetch).mockReset();
+                const client = new OidcClient({
+                    authority: "http://sts",
+                    client_id: "client",
+                    redirect_uri: "http://app/cb",
+                    usePushedAuthorizationRequests: usePar,
+                    metadata: {
+                        issuer: "http://sts",
+                        authorization_endpoint: "http://sts/authorize",
+                        pushed_authorization_request_endpoint: parEndpoint,
+                        require_pushed_authorization_requests: requirePar,
+                    },
+                });
+                const setSpy = vi.spyOn(client.settings.stateStore, "set");
+
+                if (expected === "par") {
+                    vi.mocked(fetch).mockResolvedValueOnce({
+                        status: 201,
+                        ok: true,
+                        headers: new Headers({ "Content-Type": "application/json" }),
+                        text: () => Promise.resolve(JSON.stringify({
+                            request_uri: "urn:ietf:params:oauth:request_uri:pushed-1",
+                            expires_in: 60,
+                        })),
+                    } as Response);
+
+                    const req = await client.createSigninRequest({
+                        extraQueryParams: { custom: "1" },
+                    });
+
+                    expect(fetch).toHaveBeenCalledTimes(1);
+                    expect(req.url).toBe("http://sts/authorize?client_id=client&request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3Apushed-1");
+                    expect(setSpy).toHaveBeenCalledTimes(1);
+                } else if (expected === "standard") {
+                    const req = await client.createSigninRequest({
+                        extraQueryParams: { custom: "1" },
+                    });
+
+                    expect(fetch).not.toHaveBeenCalled();
+                    expect(req.url).toContain("response_type=code");
+                    expect(req.url).toContain("custom=1");
+                    expect(setSpy).toHaveBeenCalledTimes(1);
+                } else {
+                    await expect(client.createSigninRequest({}))
+                        .rejects.toThrow(Error);
+                    expect(fetch).not.toHaveBeenCalled();
+                    expect(setSpy).not.toHaveBeenCalled();
+                }
+            });
+
+            it("should not write state to stateStore when PAR POST fails", async () => {
+                // arrange
+                vi.mocked(fetch).mockReset();
+                const client = new OidcClient({
+                    authority: "http://sts",
+                    client_id: "client",
+                    redirect_uri: "http://app/cb",
+                    usePushedAuthorizationRequests: true,
+                    metadata: {
+                        authorization_endpoint: "http://sts/authorize",
+                        pushed_authorization_request_endpoint: "http://sts/par",
+                    },
+                });
+                const setSpy = vi.spyOn(client.settings.stateStore, "set");
+
+                vi.mocked(fetch).mockResolvedValueOnce({
+                    status: 400,
+                    statusText: "Bad Request",
+                    ok: false,
+                    headers: new Headers({ "Content-Type": "application/json" }),
+                    text: () => Promise.resolve(JSON.stringify({
+                        error: "invalid_request",
+                        error_description: "Invalid redirect_uri",
+                    })),
+                } as Response);
+
+                // act & assert
+                await expect(client.createSigninRequest({}))
+                    .rejects.toBeInstanceOf(ErrorResponse);
+                expect(setSpy).not.toHaveBeenCalled();
+            });
+
+            it("should skip PAR POST when caller explicitly passes args.request_uri", async () => {
+                // arrange
+                vi.mocked(fetch).mockReset();
+                const client = new OidcClient({
+                    authority: "http://sts",
+                    client_id: "client",
+                    redirect_uri: "http://app/cb",
+                    usePushedAuthorizationRequests: true,
+                    metadata: {
+                        authorization_endpoint: "http://sts/authorize",
+                        pushed_authorization_request_endpoint: "http://sts/par",
+                        require_pushed_authorization_requests: true,
+                    },
+                });
+
+                // act
+                const req = await client.createSigninRequest({
+                    request_uri: "urn:ietf:params:oauth:request_uri:pre-registered",
+                });
+
+                // assert
+                expect(fetch).not.toHaveBeenCalled();
+                expect(req.url).toContain("request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3Apre-registered");
+            });
+
+            it("should reject when extraQueryParams contains request_uri during PAR push", async () => {
+                // arrange
+                vi.mocked(fetch).mockReset();
+                const client = new OidcClient({
+                    authority: "http://sts",
+                    client_id: "client",
+                    redirect_uri: "http://app/cb",
+                    usePushedAuthorizationRequests: true,
+                    metadata: {
+                        authorization_endpoint: "http://sts/authorize",
+                        pushed_authorization_request_endpoint: "http://sts/par",
+                    },
+                });
+                const setSpy = vi.spyOn(client.settings.stateStore, "set");
+
+                // act & assert
+                await expect(client.createSigninRequest({
+                    extraQueryParams: { request_uri: "urn:forbidden" },
+                })).rejects.toThrow(/request_uri/);
+                expect(fetch).not.toHaveBeenCalled();
+                expect(setSpy).not.toHaveBeenCalled();
+            });
+
+            it("should not shorten SigninState staleness TTL based on PAR expires_in", async () => {
+                // arrange
+                vi.mocked(fetch).mockReset();
+                const nowSpy = vi.spyOn(Date, "now");
+                const t0 = 1_700_000_000_000;
+                nowSpy.mockReturnValue(t0);
+
+                const client = new OidcClient({
+                    authority: "http://sts",
+                    client_id: "client",
+                    redirect_uri: "http://app/cb",
+                    staleStateAgeInSeconds: 900,
+                    usePushedAuthorizationRequests: true,
+                    metadata: {
+                        authorization_endpoint: "http://sts/authorize",
+                        pushed_authorization_request_endpoint: "http://sts/par",
+                    },
+                });
+
+                vi.mocked(fetch).mockResolvedValueOnce({
+                    status: 201,
+                    ok: true,
+                    headers: new Headers({ "Content-Type": "application/json" }),
+                    text: () => Promise.resolve(JSON.stringify({
+                        request_uri: "urn:ietf:params:oauth:request_uri:short-ttl",
+                        expires_in: 5,
+                    })),
+                } as Response);
+
+                const req = await client.createSigninRequest({});
+
+                // Advance clock by 30 seconds (past PAR expires_in=5s, within staleStateAgeInSeconds=900s)
+                nowSpy.mockReturnValue(t0 + 30_000);
+                await client.clearStaleState();
+
+                // act
+                const { state } = await client.readSigninResponseState(
+                    `http://app/cb?code=abc&state=${req.state.id}`,
+                );
+
+                // assert
+                expect(state.id).toBe(req.state.id);
+            });
+
+            it("should attach DPoP header with stripped htu, retry once on use_dpop_nonce, and fail if retry also returns use_dpop_nonce", async () => {
+                // arrange
+                vi.mocked(fetch).mockReset();
+                const dpopStore = new IndexedDbDPoPStore();
+                const client = new OidcClient({
+                    authority: "http://sts",
+                    client_id: "dpop_par_client",
+                    redirect_uri: "http://app/cb",
+                    usePushedAuthorizationRequests: true,
+                    dpop: {
+                        bind_authorization_code: true,
+                        store: dpopStore,
+                    },
+                    metadata: {
+                        authorization_endpoint: "http://sts/authorize",
+                        pushed_authorization_request_endpoint: "http://sts/par?foo=1#frag",
+                        token_endpoint: "http://sts/token",
+                    },
+                });
+
+                const generateProofSpy = vi.spyOn(CryptoUtils, "generateDPoPProof");
+
+                // 1st attempt: 400 use_dpop_nonce; 2nd attempt: 201 Created
+                vi.mocked(fetch)
+                    .mockResolvedValueOnce({
+                        status: 400,
+                        statusText: "Bad Request",
+                        ok: false,
+                        headers: new Headers({
+                            "Content-Type": "application/json",
+                            "DPoP-Nonce": "server-nonce-1",
+                        }),
+                        text: () => Promise.resolve(JSON.stringify({ error: "use_dpop_nonce" })),
+                    } as Response)
+                    .mockResolvedValueOnce({
+                        status: 201,
+                        ok: true,
+                        headers: new Headers({
+                            "Content-Type": "application/json",
+                            "DPoP-Nonce": "server-nonce-2",
+                        }),
+                        text: () => Promise.resolve(JSON.stringify({
+                            request_uri: "urn:ietf:params:oauth:request_uri:dpop-ok",
+                            expires_in: 60,
+                        })),
+                    } as Response);
+
+                // act
+                const req = await client.createSigninRequest({});
+
+                // assert
+                expect(fetch).toHaveBeenCalledTimes(2);
+                expect(generateProofSpy).toHaveBeenNthCalledWith(1, expect.objectContaining({
+                    url: "http://sts/par",
+                    httpMethod: "POST",
+                    nonce: undefined,
+                }));
+                expect(generateProofSpy).toHaveBeenNthCalledWith(2, expect.objectContaining({
+                    url: "http://sts/par",
+                    httpMethod: "POST",
+                    nonce: "server-nonce-1",
+                }));
+                expect(req.url).not.toContain("dpop_jkt");
+                const parBody = vi.mocked(fetch).mock.calls[1][1]?.body as URLSearchParams;
+                expect(parBody.get("dpop_jkt")).toBeTruthy();
+                const storedDpop = await dpopStore.get("dpop_par_client");
+                expect(storedDpop.nonce).toBe("server-nonce-2");
+
+                // Verify double use_dpop_nonce failure throws ErrorResponse and does not write state
+                vi.mocked(fetch)
+                    .mockResolvedValueOnce({
+                        status: 400,
+                        ok: false,
+                        headers: new Headers({
+                            "Content-Type": "application/json",
+                            "DPoP-Nonce": "server-nonce-3",
+                        }),
+                        text: () => Promise.resolve(JSON.stringify({ error: "use_dpop_nonce" })),
+                    } as Response)
+                    .mockResolvedValueOnce({
+                        status: 400,
+                        ok: false,
+                        headers: new Headers({
+                            "Content-Type": "application/json",
+                            "DPoP-Nonce": "server-nonce-4",
+                        }),
+                        text: () => Promise.resolve(JSON.stringify({ error: "use_dpop_nonce" })),
+                    } as Response);
+
+                const setSpy = vi.spyOn(client.settings.stateStore, "set");
+                await expect(client.createSigninRequest({}))
+                    .rejects.toMatchObject({
+                        name: "ErrorResponse",
+                        error: "use_dpop_nonce",
+                    });
+                expect(setSpy).not.toHaveBeenCalled();
+            });
+
+            it("should surface ErrorResponse (not ErrorDPoPNonce) without retrying when settings.dpop is undefined and PAR 4xx carries DPoP-Nonce header", async () => {
+                // arrange
+                vi.mocked(fetch).mockReset();
+                const client = new OidcClient({
+                    authority: "http://sts",
+                    client_id: "client",
+                    redirect_uri: "http://app/cb",
+                    usePushedAuthorizationRequests: true,
+                    metadata: {
+                        authorization_endpoint: "http://sts/authorize",
+                        pushed_authorization_request_endpoint: "http://sts/par",
+                    },
+                });
+                const setSpy = vi.spyOn(client.settings.stateStore, "set");
+
+                vi.mocked(fetch).mockResolvedValueOnce({
+                    status: 400,
+                    statusText: "Bad Request",
+                    ok: false,
+                    headers: new Headers({
+                        "Content-Type": "application/json",
+                        "DPoP-Nonce": "unsolicited-server-nonce",
+                    }),
+                    text: () => Promise.resolve(JSON.stringify({
+                        error: "invalid_request",
+                        error_description: "Invalid redirect_uri",
+                    })),
+                } as Response);
+
+                // act
+                let caught: unknown;
+                try {
+                    await client.createSigninRequest({});
+                } catch (err) {
+                    caught = err;
+                }
+
+                // assert
+                expect(fetch).toHaveBeenCalledTimes(1);
+                expect(setSpy).not.toHaveBeenCalled();
+                expect(caught).toBeInstanceOf(ErrorResponse);
+                expect(caught).not.toBeInstanceOf(ErrorDPoPNonce);
+                expect(caught).toMatchObject({
+                    name: "ErrorResponse",
+                    error: "invalid_request",
+                    error_description: "Invalid redirect_uri",
+                });
+            });
+
+            it("should throw descriptive Invalid pushed authorization response error (not TypeError) when PAR 201 body is JSON null", async () => {
+                // arrange
+                vi.mocked(fetch).mockReset();
+                const client = new OidcClient({
+                    authority: "http://sts",
+                    client_id: "client",
+                    redirect_uri: "http://app/cb",
+                    usePushedAuthorizationRequests: true,
+                    metadata: {
+                        authorization_endpoint: "http://sts/authorize",
+                        pushed_authorization_request_endpoint: "http://sts/par",
+                    },
+                });
+                const setSpy = vi.spyOn(client.settings.stateStore, "set");
+
+                vi.mocked(fetch).mockResolvedValueOnce({
+                    status: 201,
+                    ok: true,
+                    headers: new Headers({ "Content-Type": "application/json" }),
+                    text: () => Promise.resolve("null"),
+                } as Response);
+
+                // act
+                let caught: unknown;
+                try {
+                    await client.createSigninRequest({});
+                } catch (err) {
+                    caught = err;
+                }
+
+                // assert
+                expect(setSpy).not.toHaveBeenCalled();
+                expect(caught).toBeInstanceOf(Error);
+                expect(caught).not.toBeInstanceOf(TypeError);
+                expect((caught as Error).message).toMatch(/Invalid pushed authorization response/);
+            });
         });
     });
 

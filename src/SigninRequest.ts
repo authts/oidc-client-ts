@@ -48,6 +48,156 @@ export interface SigninRequestCreateArgs {
 }
 
 /**
+ * @internal
+ */
+export interface PreparedSigninRequest {
+    state: SigninState;
+    params: URLSearchParams;
+}
+
+/**
+ * @internal
+ */
+export interface CreatePushedSigninRequestArgs {
+    url: string;
+    client_id: string;
+    request_uri: string;
+    state: SigninState;
+}
+
+/**
+ * @internal
+ */
+export async function prepareSigninRequest({
+    // mandatory
+    url, authority, client_id, redirect_uri, response_type, scope,
+    // optional
+    state_data, response_mode, request_type, client_secret, nonce, url_state,
+    resource,
+    skipUserInfo,
+    extraQueryParams,
+    extraTokenParams,
+    disablePKCE,
+    dpopJkt,
+    omitScopeWhenRequesting,
+    ...optionalParams
+}: SigninRequestCreateArgs): Promise<PreparedSigninRequest> {
+    const logger = SigninRequest["_logger"];
+    if (!url) {
+        logger.error("create: No url passed");
+        throw new Error("url");
+    }
+    if (!client_id) {
+        logger.error("create: No client_id passed");
+        throw new Error("client_id");
+    }
+    if (!redirect_uri) {
+        logger.error("create: No redirect_uri passed");
+        throw new Error("redirect_uri");
+    }
+    if (!response_type) {
+        logger.error("create: No response_type passed");
+        throw new Error("response_type");
+    }
+    if (!scope) {
+        logger.error("create: No scope passed");
+        throw new Error("scope");
+    }
+    if (!authority) {
+        logger.error("create: No authority passed");
+        throw new Error("authority");
+    }
+
+    const state = await SigninState.create({
+        data: state_data,
+        request_type,
+        url_state,
+        code_verifier: !disablePKCE,
+        client_id, authority, redirect_uri,
+        response_mode,
+        client_secret, scope, extraTokenParams,
+        skipUserInfo,
+        nonce,
+    });
+
+    const params = new URLSearchParams();
+    params.append("client_id", client_id);
+    params.append("redirect_uri", redirect_uri);
+    params.append("response_type", response_type);
+    if (!omitScopeWhenRequesting) {
+        params.append("scope", scope);
+    }
+    if (nonce) {
+        params.append("nonce", nonce);
+    }
+
+    if (dpopJkt) {
+        params.append("dpop_jkt", dpopJkt);
+    }
+
+    let stateParam = state.id;
+    if (url_state) {
+        stateParam = `${stateParam}${URL_STATE_DELIMITER}${url_state}`;
+    }
+    params.append("state", stateParam);
+    if (state.code_challenge) {
+        params.append("code_challenge", state.code_challenge);
+        params.append("code_challenge_method", "S256");
+    }
+
+    if (resource) {
+        // https://datatracker.ietf.org/doc/html/rfc8707
+        const resources = Array.isArray(resource) ? resource : [resource];
+        resources
+            .forEach(r => params.append("resource", r));
+    }
+
+    for (const [key, value] of Object.entries({ response_mode, ...optionalParams, ...extraQueryParams })) {
+        if (value != null) {
+            params.append(key, value.toString());
+        }
+    }
+
+    return {
+        state,
+        params,
+    };
+}
+
+/**
+ * @internal
+ */
+export function createPushedSigninRequest({
+    url,
+    client_id,
+    request_uri,
+    state,
+}: CreatePushedSigninRequestArgs): SigninRequest {
+    const logger = SigninRequest["_logger"];
+    if (!url) {
+        logger.error("createPushed: No url passed");
+        throw new Error("url");
+    }
+    if (!client_id) {
+        logger.error("createPushed: No client_id passed");
+        throw new Error("client_id");
+    }
+    if (!request_uri || request_uri.trim().length === 0) {
+        logger.error("createPushed: No request_uri passed");
+        throw new Error("request_uri");
+    }
+
+    const parsedUrl = new URL(url);
+    parsedUrl.searchParams.set("client_id", client_id);
+    parsedUrl.searchParams.set("request_uri", request_uri);
+
+    return SigninRequest["_create"]({
+        url: parsedUrl.href,
+        state,
+    });
+}
+
+/**
  * @public
  */
 export class SigninRequest {
@@ -64,93 +214,18 @@ export class SigninRequest {
         this.state = args.state;
     }
 
-    public static async create({
-        // mandatory
-        url, authority, client_id, redirect_uri, response_type, scope,
-        // optional
-        state_data, response_mode, request_type, client_secret, nonce, url_state,
-        resource,
-        skipUserInfo,
-        extraQueryParams,
-        extraTokenParams,
-        disablePKCE,
-        dpopJkt,
-        omitScopeWhenRequesting,
-        ...optionalParams
-    }: SigninRequestCreateArgs): Promise<SigninRequest> {
-        if (!url) {
-            this._logger.error("create: No url passed");
-            throw new Error("url");
-        }
-        if (!client_id) {
-            this._logger.error("create: No client_id passed");
-            throw new Error("client_id");
-        }
-        if (!redirect_uri) {
-            this._logger.error("create: No redirect_uri passed");
-            throw new Error("redirect_uri");
-        }
-        if (!response_type) {
-            this._logger.error("create: No response_type passed");
-            throw new Error("response_type");
-        }
-        if (!scope) {
-            this._logger.error("create: No scope passed");
-            throw new Error("scope");
-        }
-        if (!authority) {
-            this._logger.error("create: No authority passed");
-            throw new Error("authority");
-        }
+    private static _create(args: {
+        url: string;
+        state: SigninState;
+    }): SigninRequest {
+        return new SigninRequest(args);
+    }
 
-        const state = await SigninState.create({
-            data: state_data,
-            request_type,
-            url_state,
-            code_verifier: !disablePKCE,
-            client_id, authority, redirect_uri,
-            response_mode,
-            client_secret, scope, extraTokenParams,
-            skipUserInfo,
-            nonce,
-        });
-
-        const parsedUrl = new URL(url);
-        parsedUrl.searchParams.append("client_id", client_id);
-        parsedUrl.searchParams.append("redirect_uri", redirect_uri);
-        parsedUrl.searchParams.append("response_type", response_type);
-        if (!omitScopeWhenRequesting) {
-            parsedUrl.searchParams.append("scope", scope);
-        }
-        if (nonce) {
-            parsedUrl.searchParams.append("nonce", nonce);
-        }
-
-        if (dpopJkt) {
-            parsedUrl.searchParams.append("dpop_jkt", dpopJkt);
-        }
-
-        let stateParam = state.id;
-        if (url_state) {
-            stateParam = `${stateParam}${URL_STATE_DELIMITER}${url_state}`;
-        }
-        parsedUrl.searchParams.append("state", stateParam);
-        if (state.code_challenge) {
-            parsedUrl.searchParams.append("code_challenge", state.code_challenge);
-            parsedUrl.searchParams.append("code_challenge_method", "S256");
-        }
-
-        if (resource) {
-            // https://datatracker.ietf.org/doc/html/rfc8707
-            const resources = Array.isArray(resource) ? resource : [resource];
-            resources
-                .forEach(r => parsedUrl.searchParams.append("resource", r));
-        }
-
-        for (const [key, value] of Object.entries({ response_mode, ...optionalParams, ...extraQueryParams })) {
-            if (value != null) {
-                parsedUrl.searchParams.append(key, value.toString());
-            }
+    public static async create(input: SigninRequestCreateArgs): Promise<SigninRequest> {
+        const { state, params } = await prepareSigninRequest(input);
+        const parsedUrl = new URL(input.url);
+        for (const [key, value] of params.entries()) {
+            parsedUrl.searchParams.append(key, value);
         }
 
         return new SigninRequest({

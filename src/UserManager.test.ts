@@ -1383,4 +1383,330 @@ describe("UserManager", () => {
             expect(typeof dpopProof).toBe("string");
         });
     });
+
+    describe("pushed authorization requests (RFC 9126) flows", () => {
+        const makeUnsignedJwt = (payload: Record<string, unknown>): string => {
+            const encoder = new TextEncoder();
+            const headerB64 = CryptoUtils.encodeBase64Url(encoder.encode(JSON.stringify({ alg: "none", typ: "JWT" })));
+            const payloadB64 = CryptoUtils.encodeBase64Url(encoder.encode(JSON.stringify(payload)));
+            return `${headerB64}.${payloadB64}.sig`;
+        };
+
+        it("should complete end-to-end signinRedirect -> signinRedirectCallback with PAR, PKCE, and nonce validation", async () => {
+            // arrange
+            vi.mocked(fetch).mockReset();
+            vi.mocked(window.location.assign).mockClear();
+
+            const parManager = new UserManager({
+                authority: "http://sts/oidc",
+                client_id: "c1",
+                redirect_uri: "http://app/cb",
+                monitorSession: false,
+                userStore: userStoreMock,
+                stateStore: userStoreMock,
+                usePushedAuthorizationRequests: true,
+                metadata: {
+                    issuer: "http://sts/oidc",
+                    authorization_endpoint: "http://sts/oidc/authorize",
+                    token_endpoint: "http://sts/oidc/token",
+                    pushed_authorization_request_endpoint: "http://sts/oidc/par",
+                },
+            });
+
+            vi.mocked(fetch).mockResolvedValueOnce({
+                status: 201,
+                ok: true,
+                headers: new Headers({ "Content-Type": "application/json" }),
+                text: () => Promise.resolve(JSON.stringify({
+                    request_uri: "urn:ietf:params:oauth:request_uri:abc",
+                    expires_in: 60,
+                })),
+            } as Response);
+
+            // act 1: signinRedirect
+            await parManager.signinRedirect({
+                nonce: "pushed-nonce-1",
+                extraQueryParams: { prompt_hint: "extra" },
+            });
+
+            // assert 1: front-channel redirect URL is minimal
+            expect(window.location.assign).toHaveBeenCalledWith(
+                "http://sts/oidc/authorize?client_id=c1&request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3Aabc",
+            );
+            const [parUrl, parInit] = vi.mocked(fetch).mock.calls[0];
+            expect(parUrl).toBe("http://sts/oidc/par");
+            const parBody = parInit?.body as URLSearchParams;
+            const pushedState = parBody.get("state")!;
+            const pushedChallenge = parBody.get("code_challenge")!;
+            expect(pushedState).toBeTruthy();
+            expect(pushedChallenge).toBeTruthy();
+            expect(parBody.get("code_challenge_method")).toBe("S256");
+            expect(parBody.get("nonce")).toBe("pushed-nonce-1");
+            expect(parBody.get("prompt_hint")).toBe("extra");
+
+            // act 2: signinRedirectCallback
+            const idToken = makeUnsignedJwt({
+                sub: "user-par-1",
+                iss: "http://sts/oidc",
+                aud: "c1",
+                exp: Math.floor(Date.now() / 1000) + 3600,
+                iat: Math.floor(Date.now() / 1000),
+                nonce: "pushed-nonce-1",
+            });
+            vi.mocked(fetch).mockResolvedValueOnce({
+                status: 200,
+                ok: true,
+                headers: new Headers({ "Content-Type": "application/json" }),
+                text: () => Promise.resolve(JSON.stringify({
+                    access_token: "at-par-1",
+                    token_type: "Bearer",
+                    expires_in: 3600,
+                    id_token: idToken,
+                })),
+            } as Response);
+
+            const user = await parManager.signinRedirectCallback(`http://app/cb?code=xyz&state=${pushedState}`);
+
+            // assert 2: token exchange received matching PKCE code_verifier and validated pushed nonce
+            expect(user.profile.sub).toBe("user-par-1");
+            const [tokenUrl, tokenInit] = vi.mocked(fetch).mock.calls[1];
+            expect(tokenUrl).toBe("http://sts/oidc/token");
+            const tokenBody = tokenInit?.body as URLSearchParams;
+            expect(tokenBody.get("code")).toBe("xyz");
+            const verifier = tokenBody.get("code_verifier")!;
+            await expect(CryptoUtils.generateCodeChallenge(verifier)).resolves.toBe(pushedChallenge);
+        });
+
+        it("should prepare PopupWindow before PAR POST and call handle.close() if PAR POST fails", async () => {
+            // arrange
+            vi.mocked(fetch).mockReset();
+            const callOrder: string[] = [];
+            const parManager = new UserManager({
+                authority: "http://sts/oidc",
+                client_id: "c1",
+                redirect_uri: "http://app/cb",
+                popup_redirect_uri: "http://app/popup-cb",
+                monitorSession: false,
+                userStore: userStoreMock,
+                stateStore: userStoreMock,
+                usePushedAuthorizationRequests: true,
+                metadata: {
+                    authorization_endpoint: "http://sts/oidc/authorize",
+                    token_endpoint: "http://sts/oidc/token",
+                    pushed_authorization_request_endpoint: "http://sts/oidc/par",
+                },
+            });
+
+            const closeMock = vi.fn(() => {
+                callOrder.push("close");
+            });
+            const navigateMock = vi.fn();
+            vi.spyOn(parManager["_popupNavigator"], "prepare").mockImplementation(async () => {
+                callOrder.push("prepare");
+                return {
+                    navigate: navigateMock,
+                    close: closeMock,
+                } as unknown as PopupWindow;
+            });
+
+            vi.mocked(fetch).mockImplementationOnce(async () => {
+                callOrder.push("par_fetch");
+                return {
+                    status: 400,
+                    statusText: "Bad Request",
+                    ok: false,
+                    headers: new Headers({ "Content-Type": "application/json" }),
+                    text: () => Promise.resolve(JSON.stringify({ error: "invalid_request" })),
+                } as Response;
+            });
+
+            // act & assert: failure path closes popup handle
+            await expect(parManager.signinPopup()).rejects.toThrow();
+            expect(callOrder).toEqual(["prepare", "par_fetch", "close"]);
+            expect(navigateMock).not.toHaveBeenCalled();
+
+            // Success path navigates popup to minimal PAR URL
+            const closeMock2 = vi.fn();
+            const navigateMock2 = vi.fn().mockImplementation(async (params: { url: string; state: string }) => {
+                expect(params.url).toBe("http://sts/oidc/authorize?client_id=c1&request_uri=urn%3Areq%3Apopup");
+                return { url: `http://app/popup-cb?code=pcode&state=${params.state}` };
+            });
+            vi.spyOn(parManager["_popupNavigator"], "prepare").mockResolvedValueOnce({
+                navigate: navigateMock2,
+                close: closeMock2,
+            } as unknown as PopupWindow);
+            vi.spyOn(parManager["_client"], "processSigninResponse").mockResolvedValueOnce({
+                access_token: "at",
+                token_type: "Bearer",
+                profile: { sub: "popup-user" },
+            } as unknown as SigninResponse);
+            vi.mocked(fetch).mockResolvedValueOnce({
+                status: 201,
+                ok: true,
+                headers: new Headers({ "Content-Type": "application/json" }),
+                text: () => Promise.resolve(JSON.stringify({
+                    request_uri: "urn:req:popup",
+                    expires_in: 60,
+                })),
+            } as Response);
+
+            const popupUser = await parManager.signinPopup();
+            expect(popupUser.profile.sub).toBe("popup-user");
+            expect(navigateMock2).toHaveBeenCalledTimes(1);
+            expect(closeMock2).not.toHaveBeenCalled();
+        });
+
+        it("should push prompt=none and silent_redirect_uri in signinSilent & querySessionStatus and close iframe handle on PAR failure", async () => {
+            // arrange
+            vi.mocked(fetch).mockReset();
+            const parManager = new UserManager({
+                authority: "http://sts/oidc",
+                client_id: "c1",
+                redirect_uri: "http://app/cb",
+                silent_redirect_uri: "http://app/silent-cb",
+                monitorSession: false,
+                userStore: userStoreMock,
+                stateStore: userStoreMock,
+                usePushedAuthorizationRequests: true,
+                metadata: {
+                    authorization_endpoint: "http://sts/oidc/authorize",
+                    token_endpoint: "http://sts/oidc/token",
+                    pushed_authorization_request_endpoint: "http://sts/oidc/par",
+                },
+            });
+
+            // 1. signinSilent PAR success
+            const silentClose = vi.fn();
+            const silentNavigate = vi.fn().mockImplementation(async (params: { url: string; state: string }) => {
+                expect(params.url).toBe("http://sts/oidc/authorize?client_id=c1&request_uri=urn%3Areq%3Asilent");
+                return { url: `http://app/silent-cb?code=scode&state=${params.state}` };
+            });
+            vi.spyOn(parManager["_iframeNavigator"], "prepare").mockResolvedValueOnce({
+                navigate: silentNavigate,
+                close: silentClose,
+            });
+            vi.spyOn(parManager["_client"], "processSigninResponse").mockResolvedValueOnce({
+                access_token: "at-s",
+                token_type: "Bearer",
+                profile: { sub: "silent-user" },
+            } as unknown as SigninResponse);
+            vi.mocked(fetch).mockResolvedValueOnce({
+                status: 201,
+                ok: true,
+                headers: new Headers({ "Content-Type": "application/json" }),
+                text: () => Promise.resolve(JSON.stringify({
+                    request_uri: "urn:req:silent",
+                    expires_in: 60,
+                })),
+            } as Response);
+
+            await parManager.signinSilent();
+            const silentParBody = vi.mocked(fetch).mock.calls[0][1]?.body as URLSearchParams;
+            expect(silentParBody.get("prompt")).toBe("none");
+            expect(silentParBody.get("redirect_uri")).toBe("http://app/silent-cb");
+            expect(silentClose).not.toHaveBeenCalled();
+
+            // 2. signinSilent PAR failure -> closes iframe handle
+            const silentFailClose = vi.fn();
+            vi.spyOn(parManager["_iframeNavigator"], "prepare").mockResolvedValueOnce({
+                navigate: vi.fn(),
+                close: silentFailClose,
+            });
+            vi.mocked(fetch).mockRejectedValueOnce(new TypeError("Failed to fetch"));
+            await expect(parManager.signinSilent()).rejects.toThrow("Failed to fetch");
+            expect(silentFailClose).toHaveBeenCalledTimes(1);
+
+            // 3. querySessionStatus PAR failure -> closes iframe handle
+            const queryFailClose = vi.fn();
+            vi.spyOn(parManager["_iframeNavigator"], "prepare").mockResolvedValueOnce({
+                navigate: vi.fn(),
+                close: queryFailClose,
+            });
+            vi.mocked(fetch).mockRejectedValueOnce(new TypeError("PAR CORS failure"));
+            await expect(parManager.querySessionStatus()).rejects.toThrow("PAR CORS failure");
+            expect(queryFailClose).toHaveBeenCalledTimes(1);
+        });
+
+        it("should use identical DPoP key across dpop_jkt, PAR DPoP header, and token exchange DPoP header", async () => {
+            // arrange
+            vi.mocked(fetch).mockReset();
+            const dpopStore = new IndexedDbDPoPStore();
+            const parManager = new UserManager({
+                authority: "http://sts/oidc",
+                client_id: "dpop_c1",
+                redirect_uri: "http://app/cb",
+                monitorSession: false,
+                userStore: userStoreMock,
+                stateStore: userStoreMock,
+                usePushedAuthorizationRequests: true,
+                dpop: {
+                    bind_authorization_code: true,
+                    store: dpopStore,
+                },
+                metadata: {
+                    issuer: "http://sts/oidc",
+                    authorization_endpoint: "http://sts/oidc/authorize",
+                    token_endpoint: "http://sts/oidc/token",
+                    pushed_authorization_request_endpoint: "http://sts/oidc/par",
+                },
+            });
+
+            const decodeJwtHeaderJwk = (jwt: string): JsonWebKey => {
+                const headerSegment = jwt.split(".")[0].replace(/-/g, "+").replace(/_/g, "/");
+                const parsed = JSON.parse(atob(headerSegment)) as { jwk: JsonWebKey };
+                return parsed.jwk;
+            };
+
+            vi.mocked(fetch).mockResolvedValueOnce({
+                status: 201,
+                ok: true,
+                headers: new Headers({ "Content-Type": "application/json" }),
+                text: () => Promise.resolve(JSON.stringify({
+                    request_uri: "urn:ietf:params:oauth:request_uri:dpop-e2e",
+                    expires_in: 60,
+                })),
+            } as Response);
+
+            // act 1: signinRedirect
+            await parManager.signinRedirect();
+            const [, parInit] = vi.mocked(fetch).mock.calls[0];
+            const parBody = parInit?.body as URLSearchParams;
+            const pushedState = parBody.get("state")!;
+            const pushedDpopJkt = parBody.get("dpop_jkt")!;
+            const parHeaders = parInit?.headers as Record<string, string>;
+            const parDpopJwk = decodeJwtHeaderJwk(parHeaders["DPoP"]);
+
+            // act 2: signinRedirectCallback
+            const idToken = makeUnsignedJwt({
+                sub: "dpop-user-1",
+                iss: "http://sts/oidc",
+                aud: "dpop_c1",
+                exp: Math.floor(Date.now() / 1000) + 3600,
+                iat: Math.floor(Date.now() / 1000),
+            });
+            vi.mocked(fetch).mockResolvedValueOnce({
+                status: 200,
+                ok: true,
+                headers: new Headers({ "Content-Type": "application/json" }),
+                text: () => Promise.resolve(JSON.stringify({
+                    access_token: "dpop-at-1",
+                    token_type: "DPoP",
+                    expires_in: 3600,
+                    id_token: idToken,
+                })),
+            } as Response);
+
+            await parManager.signinRedirectCallback(`http://app/cb?code=dcode&state=${pushedState}`);
+            const [, tokenInit] = vi.mocked(fetch).mock.calls[1];
+            const tokenHeaders = tokenInit?.headers as Record<string, string>;
+            const tokenDpopJwk = decodeJwtHeaderJwk(tokenHeaders["DPoP"]);
+
+            // assert: all 3 thumbprints match the single DPoP key pair
+            const parThumbprint = await CryptoUtils.customCalculateJwkThumbprint(parDpopJwk);
+            const tokenThumbprint = await CryptoUtils.customCalculateJwkThumbprint(tokenDpopJwk);
+            expect(pushedDpopJkt).toBeTruthy();
+            expect(parThumbprint).toBe(pushedDpopJkt);
+            expect(tokenThumbprint).toBe(pushedDpopJkt);
+        });
+    });
 });

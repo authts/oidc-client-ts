@@ -7,13 +7,13 @@ import { type ExtraHeader, type OidcClientSettings, OidcClientSettingsStore } fr
 import { ResponseValidator } from "./ResponseValidator";
 import { MetadataService } from "./MetadataService";
 import type { RefreshState } from "./RefreshState";
-import { SigninRequest, type SigninRequestCreateArgs } from "./SigninRequest";
+import { SigninRequest, type SigninRequestCreateArgs, prepareSigninRequest, createPushedSigninRequest } from "./SigninRequest";
 import { SigninResponse } from "./SigninResponse";
 import { SignoutRequest, type SignoutRequestArgs } from "./SignoutRequest";
 import { SignoutResponse } from "./SignoutResponse";
 import { SigninState } from "./SigninState";
 import { State } from "./State";
-import { TokenClient } from "./TokenClient";
+import { TokenClient, type PushedAuthorizationResponse } from "./TokenClient";
 import { ClaimsService } from "./ClaimsService";
 import { DPoPState, type DPoPStore } from "./DPoPStore";
 import { ErrorDPoPNonce } from "./errors/ErrorDPoPNonce";
@@ -126,23 +126,141 @@ export class OidcClient {
         const url = await this.metadataService.getAuthorizationEndpoint();
         logger.debug("Received authorization endpoint", url);
 
-        const signinRequest = await SigninRequest.create({
-            url,
-            authority: this.settings.authority,
-            client_id: this.settings.client_id,
-            redirect_uri,
-            response_type,
-            scope,
-            state_data: state,
-            url_state,
-            prompt, display, max_age, ui_locales, id_token_hint, login_hint, acr_values, dpopJkt,
-            resource, request, request_uri, extraQueryParams, extraTokenParams, request_type, response_mode,
-            client_secret: this.settings.client_secret,
-            skipUserInfo,
-            nonce,
-            disablePKCE: this.settings.disablePKCE,
-            omitScopeWhenRequesting,
-        });
+        let shouldUsePar = false;
+        if (!request_uri) {
+            const requirePar = await this._resolveRequirePar();
+            if (this.settings.usePushedAuthorizationRequests === false) {
+                if (requirePar) {
+                    logger.throw(new Error("Authorization server requires pushed authorization requests, while usePushedAuthorizationRequests is set to false"));
+                }
+            } else if (this.settings.usePushedAuthorizationRequests === true || requirePar) {
+                shouldUsePar = true;
+            }
+        }
+
+        let signinRequest: SigninRequest;
+        if (shouldUsePar) {
+            if (extraQueryParams && Object.prototype.hasOwnProperty.call(extraQueryParams, "request_uri") && extraQueryParams.request_uri != null) {
+                logger.throw(new Error("request_uri must not be included in extraQueryParams when using pushed authorization requests"));
+            }
+
+            const parEndpoint = await this.metadataService.getPushedAuthorizationRequestEndpoint();
+            if (!parEndpoint) {
+                logger.throw(new Error("No pushed_authorization_request_endpoint configured on metadata"));
+                // eslint-disable-next-line @typescript-eslint/only-throw-error
+                throw null; // https://github.com/microsoft/TypeScript/issues/46972
+            }
+
+            let effectiveDpopJkt = dpopJkt;
+            let extraHeaders: Record<string, ExtraHeader> | undefined;
+            let onDpopNonce: ((dpopNonce: string) => Promise<void>) | undefined;
+            const htu = this._stripUrlQueryAndFragment(parEndpoint);
+
+            if (this.settings.dpop && this.settings.dpop.store) {
+                const dpopStore = this.settings.dpop.store;
+                if (!effectiveDpopJkt && this.settings.dpop.bind_authorization_code) {
+                    const dpopState = await this._getOrCreateDpopState(dpopStore);
+                    effectiveDpopJkt = await CryptoUtils.generateDPoPJkt(dpopState.keys);
+                }
+                const dpopProof = await this._getDpopProofForUrl(dpopStore, htu);
+                extraHeaders = { DPoP: dpopProof };
+                onDpopNonce = async (dpopNonce: string) => {
+                    await this._getOrCreateDpopState(dpopStore, dpopNonce);
+                };
+            }
+
+            const { state: preparedState, params } = await prepareSigninRequest({
+                url,
+                authority: this.settings.authority,
+                client_id: this.settings.client_id,
+                redirect_uri,
+                response_type,
+                scope,
+                state_data: state,
+                url_state,
+                prompt, display, max_age, ui_locales, id_token_hint, login_hint, acr_values,
+                dpopJkt: effectiveDpopJkt,
+                resource, request, extraQueryParams, extraTokenParams, request_type, response_mode,
+                client_secret: this.settings.client_secret,
+                skipUserInfo,
+                nonce,
+                disablePKCE: this.settings.disablePKCE,
+                omitScopeWhenRequesting,
+            });
+
+            let parResponse: PushedAuthorizationResponse;
+            const hasDpopStore = Boolean(this.settings.dpop && this.settings.dpop.store);
+            try {
+                parResponse = await this._tokenClient.pushAuthorizationRequest(params, {
+                    extraHeaders,
+                    onDpopNonce,
+                    handleDpopNonce: hasDpopStore,
+                });
+            } catch (err) {
+                if (err instanceof ErrorDPoPNonce) {
+                    const errJson = this._tryParseOAuthError(err.message);
+                    if (!this.settings.dpop || !this.settings.dpop.store) {
+                        if (errJson) {
+                            throw new ErrorResponse(errJson, params);
+                        }
+                        throw new Error(err.message);
+                    }
+                    const dpopStore = this.settings.dpop.store;
+                    if (errJson && errJson.error !== "use_dpop_nonce") {
+                        await this._getOrCreateDpopState(dpopStore, err.nonce);
+                        throw new ErrorResponse(errJson, params);
+                    }
+                    extraHeaders = {
+                        ...extraHeaders,
+                        DPoP: await this._getDpopProofForUrl(dpopStore, htu, err.nonce),
+                    };
+                    try {
+                        parResponse = await this._tokenClient.pushAuthorizationRequest(params, {
+                            extraHeaders,
+                            onDpopNonce,
+                            handleDpopNonce: true,
+                        });
+                    } catch (retryErr) {
+                        if (retryErr instanceof ErrorDPoPNonce) {
+                            await this._getOrCreateDpopState(dpopStore, retryErr.nonce);
+                            const retryJson = this._tryParseOAuthError(retryErr.message);
+                            if (retryJson) {
+                                throw new ErrorResponse(retryJson, params);
+                            }
+                            throw new Error(retryErr.message);
+                        }
+                        throw retryErr;
+                    }
+                } else {
+                    throw err;
+                }
+            }
+
+            signinRequest = createPushedSigninRequest({
+                url,
+                client_id: this.settings.client_id,
+                request_uri: parResponse.request_uri,
+                state: preparedState,
+            });
+        } else {
+            signinRequest = await SigninRequest.create({
+                url,
+                authority: this.settings.authority,
+                client_id: this.settings.client_id,
+                redirect_uri,
+                response_type,
+                scope,
+                state_data: state,
+                url_state,
+                prompt, display, max_age, ui_locales, id_token_hint, login_hint, acr_values, dpopJkt,
+                resource, request, request_uri, extraQueryParams, extraTokenParams, request_type, response_mode,
+                client_secret: this.settings.client_secret,
+                skipUserInfo,
+                nonce,
+                disablePKCE: this.settings.disablePKCE,
+                omitScopeWhenRequesting,
+            });
+        }
 
         // house cleaning
         await this.clearStaleState();
@@ -210,11 +328,18 @@ export class OidcClient {
     }
 
     async getDpopProof(dpopStore: DPoPStore, nonce?: string): Promise<string> {
-        let keyPair: CryptoKeyPair;
+        return await this._getDpopProofForUrl(
+            dpopStore,
+            await this.metadataService.getTokenEndpoint(false),
+            nonce,
+        );
+    }
+
+    private async _getOrCreateDpopState(dpopStore: DPoPStore, nonce?: string): Promise<DPoPState> {
         let dpopState: DPoPState;
 
         if (!(await dpopStore.getAllKeys()).includes(this.settings.client_id)) {
-            keyPair = await CryptoUtils.generateDPoPKeys();
+            const keyPair = await CryptoUtils.generateDPoPKeys();
             dpopState = new DPoPState(keyPair, nonce);
             await dpopStore.set(this.settings.client_id, dpopState);
         } else {
@@ -227,12 +352,59 @@ export class OidcClient {
             }
         }
 
+        return dpopState;
+    }
+
+    private async _getDpopProofForUrl(dpopStore: DPoPStore, url: string, nonce?: string): Promise<string> {
+        const dpopState = await this._getOrCreateDpopState(dpopStore, nonce);
+
         return await CryptoUtils.generateDPoPProof({
-            url: await this.metadataService.getTokenEndpoint(false),
+            url,
             httpMethod: "POST",
             keyPair: dpopState.keys,
             nonce: dpopState.nonce,
         });
+    }
+
+    private async _resolveRequirePar(): Promise<boolean> {
+        if (
+            this.metadataService["_metadata"] !== null ||
+            !Object.prototype.hasOwnProperty.call(this.metadataService, "getAuthorizationEndpoint") ||
+            Object.prototype.hasOwnProperty.call(this.metadataService, "getRequirePushedAuthorizationRequests") ||
+            Object.prototype.hasOwnProperty.call(this.metadataService, "getMetadata") ||
+            Object.getPrototypeOf(this.metadataService) !== MetadataService.prototype
+        ) {
+            return await this.metadataService.getRequirePushedAuthorizationRequests();
+        }
+        return false;
+    }
+
+    private _stripUrlQueryAndFragment(endpointUrl: string): string {
+        try {
+            const parsedUrl = new URL(endpointUrl);
+            parsedUrl.search = "";
+            parsedUrl.hash = "";
+            return parsedUrl.href;
+        } catch {
+            return endpointUrl.split(/[?#]/)[0];
+        }
+    }
+
+    private _tryParseOAuthError(message: string): { error: string; error_description?: string; error_uri?: string } | null {
+        try {
+            const parsed: unknown = JSON.parse(message);
+            if (parsed && typeof parsed === "object" && "error" in parsed && typeof parsed.error === "string" && parsed.error) {
+                const record = parsed as Record<string, unknown>;
+                return {
+                    error: parsed.error,
+                    error_description: typeof record.error_description === "string" ? record.error_description : undefined,
+                    error_uri: typeof record.error_uri === "string" ? record.error_uri : undefined,
+                };
+            }
+        } catch {
+            // ignore non-JSON error messages
+        }
+        return null;
     }
 
     public async processResourceOwnerPasswordCredentials({

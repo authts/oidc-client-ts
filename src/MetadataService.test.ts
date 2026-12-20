@@ -457,6 +457,114 @@ describe("MetadataService", () => {
         });
     });
 
+    describe("getPushedAuthorizationRequestEndpoint", () => {
+        it("should return value from static metadata", async () => {
+            // arrange
+            settings = {
+                authority: "authority",
+                client_id: "client",
+                redirect_uri: "redirect",
+                metadata: {
+                    pushed_authorization_request_endpoint: "http://sts/par",
+                },
+            };
+            subject = new MetadataService(new OidcClientSettingsStore(settings));
+
+            // act
+            const result = await subject.getPushedAuthorizationRequestEndpoint();
+
+            // assert
+            expect(result).toEqual("http://sts/par");
+        });
+
+        it("should return value from discovery json and metadataSeed", async () => {
+            // arrange
+            settings = {
+                authority: "authority",
+                client_id: "client",
+                redirect_uri: "redirect",
+                metadataSeed: {
+                    pushed_authorization_request_endpoint: "http://sts/seeded-par",
+                },
+            };
+            subject = new MetadataService(new OidcClientSettingsStore(settings));
+            const jsonService = subject["_jsonService"];
+            vi.spyOn(jsonService, "getJson").mockResolvedValue({
+                issuer: "http://sts",
+            });
+
+            // act
+            const result = await subject.getPushedAuthorizationRequestEndpoint();
+
+            // assert
+            expect(result).toEqual("http://sts/seeded-par");
+        });
+
+        it("should return undefined when omitted or empty", async () => {
+            // arrange
+            settings = {
+                authority: "authority",
+                client_id: "client",
+                redirect_uri: "redirect",
+                metadata: {},
+            };
+            subject = new MetadataService(new OidcClientSettingsStore(settings));
+
+            // act & assert
+            await expect(subject.getPushedAuthorizationRequestEndpoint()).resolves.toBeUndefined();
+
+            settings.metadata = { pushed_authorization_request_endpoint: "   " };
+            subject = new MetadataService(new OidcClientSettingsStore(settings));
+            await expect(subject.getPushedAuthorizationRequestEndpoint()).resolves.toBeUndefined();
+        });
+    });
+
+    describe("getRequirePushedAuthorizationRequests", () => {
+        it("should return true when metadata value is true", async () => {
+            // arrange
+            settings = {
+                authority: "authority",
+                client_id: "client",
+                redirect_uri: "redirect",
+                metadata: {
+                    require_pushed_authorization_requests: true,
+                },
+            };
+            subject = new MetadataService(new OidcClientSettingsStore(settings));
+
+            // act & assert
+            await expect(subject.getRequirePushedAuthorizationRequests()).resolves.toBe(true);
+        });
+
+        it("should return false when false, omitted, or non-boolean", async () => {
+            // arrange
+            settings = {
+                authority: "authority",
+                client_id: "client",
+                redirect_uri: "redirect",
+                metadata: {
+                    require_pushed_authorization_requests: false,
+                },
+            };
+            subject = new MetadataService(new OidcClientSettingsStore(settings));
+            await expect(subject.getRequirePushedAuthorizationRequests()).resolves.toBe(false);
+
+            settings.metadata = {};
+            subject = new MetadataService(new OidcClientSettingsStore(settings));
+            await expect(subject.getRequirePushedAuthorizationRequests()).resolves.toBe(false);
+
+            subject = new MetadataService(new OidcClientSettingsStore({
+                authority: "authority",
+                client_id: "client",
+                redirect_uri: "redirect",
+            }));
+            vi.spyOn(subject["_jsonService"], "getJson").mockResolvedValue({
+                require_pushed_authorization_requests: "true",
+            });
+            await expect(subject.getRequirePushedAuthorizationRequests()).resolves.toBe(false);
+        });
+    });
+
     describe("getSigningKeys", () => {
         it("should use signingKeys on settings", async () => {
             // arrange
