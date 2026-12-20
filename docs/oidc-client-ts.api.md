@@ -287,6 +287,10 @@ export class MetadataService {
     // (undocumented)
     protected _getMetadataProperty(name: keyof OidcMetadata, optional?: boolean): Promise<string | boolean | string[] | undefined>;
     // (undocumented)
+    getPushedAuthorizationRequestEndpoint(): Promise<string | undefined>;
+    // (undocumented)
+    getRequirePushedAuthorizationRequests(): Promise<boolean>;
+    // (undocumented)
     getRevocationEndpoint(optional: false): Promise<string>;
     // (undocumented)
     getRevocationEndpoint(optional?: true): Promise<string | undefined>;
@@ -425,6 +429,7 @@ export interface OidcClientSettings {
     stateStore?: StateStore;
     token_endpoint_auth_signing_alg?: "HS256" | "HS384" | "HS512";
     ui_locales?: string;
+    usePushedAuthorizationRequests?: boolean;
 }
 
 // @public
@@ -502,6 +507,8 @@ export class OidcClientSettingsStore {
     readonly token_endpoint_auth_signing_alg: "HS256" | "HS384" | "HS512";
     // (undocumented)
     readonly ui_locales: string | undefined;
+    // (undocumented)
+    readonly usePushedAuthorizationRequests?: boolean;
 }
 
 // @public
@@ -523,8 +530,10 @@ export interface OidcMetadata {
     introspection_endpoint: string;
     issuer: string;
     jwks_uri: string;
+    pushed_authorization_request_endpoint?: string;
     registration_endpoint: string;
     request_object_signing_alg_values_supported: string[];
+    require_pushed_authorization_requests?: boolean;
     response_modes_supported: string[];
     response_types_supported: string[];
     revocation_endpoint: string;

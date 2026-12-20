@@ -405,6 +405,81 @@ describe("JsonService", () => {
             expect(result).toEqual(json);
         });
 
+        it("should fulfill promise when http response is 201 Created", async () => {
+            // arrange
+            const json = { request_uri: "urn:ietf:params:oauth:request_uri:abc", expires_in: 60 };
+            const onDpopNonce = vi.fn();
+            vi.mocked(fetch).mockResolvedValue({
+                status: 201,
+                ok: true,
+                headers: new Headers({
+                    "Content-Type": "application/json",
+                    "DPoP-Nonce": "par-nonce-1",
+                }),
+                text: () => Promise.resolve(JSON.stringify(json)),
+            } as Response);
+
+            // act
+            const result = await subject.postForm("http://test", {
+                body: new URLSearchParams("client_id=client"),
+                onDpopNonce,
+            });
+
+            // assert
+            expect(result).toEqual(json);
+            expect(onDpopNonce).toHaveBeenCalledWith("par-nonce-1");
+        });
+
+        it("should throw ErrorResponse on 401 with OAuth JSON error", async () => {
+            // arrange
+            const json = { error: "invalid_client", error_description: "Bad client credentials" };
+            vi.mocked(fetch).mockResolvedValue({
+                status: 401,
+                statusText: "Unauthorized",
+                ok: false,
+                headers: new Headers({
+                    "Content-Type": "application/json",
+                }),
+                text: () => Promise.resolve(JSON.stringify(json)),
+            } as Response);
+
+            // act & assert
+            await expect(subject.postForm("http://test", { body: new URLSearchParams("client_id=client") }))
+                .rejects.toMatchObject({
+                    name: "ErrorResponse",
+                    error: "invalid_client",
+                    error_description: "Bad client credentials",
+                });
+        });
+
+        it.each([
+            { status: 401, statusText: "Unauthorized", bodyText: "" },
+            { status: 413, statusText: "Payload Too Large", bodyText: "Payload Too Large" },
+            { status: 500, statusText: "Internal Server Error", bodyText: "null" },
+        ])("should throw standard Error on $status with empty or non-object body", async ({ status, statusText, bodyText }) => {
+            // arrange
+            vi.mocked(fetch).mockResolvedValue({
+                status,
+                statusText,
+                ok: false,
+                headers: new Headers(),
+                text: () => Promise.resolve(bodyText),
+            } as Response);
+
+            // act
+            let caught: unknown;
+            try {
+                await subject.postForm("http://test", { body: new URLSearchParams("client_id=client") });
+            } catch (err) {
+                caught = err;
+            }
+
+            // assert
+            expect(caught).toBeInstanceOf(Error);
+            expect(caught).not.toBeInstanceOf(ErrorResponse);
+            expect((caught as Error).message).toContain(String(status));
+        });
+
         it("should reject promise when http response is error", async () => {
             // arrange
             vi.mocked(fetch).mockRejectedValue(new Error("Network Error"));
@@ -545,6 +620,41 @@ describe("JsonService", () => {
             await expect(subject.postForm("http://test", { body: new URLSearchParams("payload=dummy") }))
                 // assert
                 .rejects.toThrow(ErrorDPoPNonce);
+        });
+
+        it("should surface ErrorResponse instead of ErrorDPoPNonce on 4xx with DPoP-Nonce header when handleDpopNonce is false", async () => {
+            // arrange
+            const json = { error: "invalid_request", error_description: "Invalid redirect_uri" };
+            vi.mocked(fetch).mockResolvedValue({
+                status: 400,
+                statusText: "Bad Request",
+                ok: false,
+                headers: new Headers({
+                    "Content-Type": "application/json",
+                    "DPoP-Nonce": "some-nonce",
+                }),
+                text: () => Promise.resolve(JSON.stringify(json)),
+            } as Response);
+
+            // act
+            let caught: unknown;
+            try {
+                await subject.postForm("http://test", {
+                    body: new URLSearchParams("client_id=client"),
+                    handleDpopNonce: false,
+                });
+            } catch (err) {
+                caught = err;
+            }
+
+            // assert
+            expect(caught).toBeInstanceOf(ErrorResponse);
+            expect(caught).not.toBeInstanceOf(ErrorDPoPNonce);
+            expect(caught).toMatchObject({
+                name: "ErrorResponse",
+                error: "invalid_request",
+                error_description: "Invalid redirect_uri",
+            });
         });
 
         it("should reject promise when http response is not 200", async () => {

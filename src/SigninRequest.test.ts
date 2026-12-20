@@ -2,7 +2,12 @@
 // Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
 
 import { describe, beforeEach, it, expect } from "vitest";
-import { SigninRequest, type SigninRequestCreateArgs } from "./SigninRequest";
+import {
+    SigninRequest,
+    type SigninRequestCreateArgs,
+    prepareSigninRequest,
+    createPushedSigninRequest,
+} from "./SigninRequest";
 import { URL_STATE_DELIMITER } from "./utils";
 
 describe("SigninRequest", () => {
@@ -314,6 +319,65 @@ describe("SigninRequest", () => {
 
             // assert
             expect(subject.url).toContain("dpop_jkt=foo");
+        });
+    });
+
+    describe("pushed authorization request", () => {
+        it("should build pushed SigninRequest URL with only client_id and request_uri while preserving state and static query params", async () => {
+            // arrange
+            const parArgs: SigninRequestCreateArgs = {
+                ...settings,
+                url: "http://sts/signin?tenant=acme",
+                nonce: "nonce-123",
+                prompt: "login",
+                resource: ["urn:res:a", "urn:res:b"],
+                extraQueryParams: { custom_param: "val" },
+                extraTokenParams: { token_extra: "tok" },
+                response_mode: "query",
+                dpopJkt: "jkt-thumbprint",
+            };
+
+            // act
+            const { state, params } = await prepareSigninRequest(parArgs);
+            const pushed = createPushedSigninRequest({
+                url: parArgs.url,
+                client_id: parArgs.client_id,
+                request_uri: "urn:ietf:params:oauth:request_uri:6esc_11ACC5bwc014ltc14eY22c",
+                state,
+            });
+
+            // assert
+            expect(pushed).toBeInstanceOf(SigninRequest);
+            const redirectUrl = new URL(pushed.url);
+            expect(Array.from(redirectUrl.searchParams.keys())).toEqual(["tenant", "client_id", "request_uri"]);
+            expect(redirectUrl.searchParams.get("tenant")).toBe("acme");
+            expect(redirectUrl.searchParams.get("client_id")).toBe("client");
+            expect(redirectUrl.searchParams.get("request_uri")).toBe("urn:ietf:params:oauth:request_uri:6esc_11ACC5bwc014ltc14eY22c");
+            expect(pushed.url).toContain("request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3A6esc_11ACC5bwc014ltc14eY22c");
+
+            // Params pushed to PAR body include everything and omit code_verifier / extraTokenParams
+            expect(params.get("client_id")).toBe("client");
+            expect(params.get("redirect_uri")).toBe("http://app");
+            expect(params.get("response_type")).toBe("code");
+            expect(params.get("scope")).toBe("openid");
+            expect(params.get("state")).toBe(state.id);
+            expect(params.get("nonce")).toBe("nonce-123");
+            expect(params.get("prompt")).toBe("login");
+            expect(params.get("custom_param")).toBe("val");
+            expect(params.get("dpop_jkt")).toBe("jkt-thumbprint");
+            expect(params.get("code_challenge")).toBe(state.code_challenge);
+            expect(params.get("code_challenge_method")).toBe("S256");
+            expect(params.getAll("resource")).toEqual(["urn:res:a", "urn:res:b"]);
+            expect(params.has("code_verifier")).toBe(false);
+            expect(params.has("token_extra")).toBe(false);
+
+            // State retains PKCE verifier, nonce, redirect_uri, extraTokenParams, response_mode
+            expect(pushed.state.id).toBe(state.id);
+            expect(pushed.state.code_verifier).toBeDefined();
+            expect(pushed.state.nonce).toBe("nonce-123");
+            expect(pushed.state.redirect_uri).toBe("http://app");
+            expect(pushed.state.extraTokenParams).toEqual({ token_extra: "tok" });
+            expect(pushed.state.response_mode).toBe("query");
         });
     });
 });

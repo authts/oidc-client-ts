@@ -29,6 +29,8 @@ export interface PostFormOpts {
     timeoutInSeconds?: number;
     initCredentials?: "same-origin" | "include" | "omit";
     extraHeaders?: Record<string, ExtraHeader>;
+    onDpopNonce?: (nonce: string) => void | Promise<void>;
+    handleDpopNonce?: boolean;
 }
 
 /**
@@ -122,7 +124,7 @@ export class JsonService {
         }
         if (!response.ok) {
             logger.error("Error from server:", json);
-            if (json.error) {
+            if (json && typeof json === "object" && typeof json.error === "string" && json.error) {
                 throw new ErrorResponse(json);
             }
             throw new Error(`${response.statusText} (${response.status}): ${JSON.stringify(json)}`);
@@ -136,6 +138,8 @@ export class JsonService {
         timeoutInSeconds,
         initCredentials,
         extraHeaders,
+        onDpopNonce,
+        handleDpopNonce = true,
     }: PostFormOpts): Promise<Record<string, unknown>> {
         const logger = this._logger.create("postForm");
         const headers: HeadersInit = {
@@ -165,33 +169,39 @@ export class JsonService {
             throw new Error(`Invalid response Content-Type: ${(contentType ?? "undefined")}, from URL: ${url}`);
         }
 
+        const isOk = response.ok ?? (response.status >= 200 && response.status < 300);
         const responseText = await response.text();
 
-        let json: Record<string, unknown> = {};
+        let json: Record<string, unknown> | null = {};
         if (responseText) {
             try {
                 json = JSON.parse(responseText);
             }
             catch (err) {
                 logger.error("Error parsing JSON response", err);
-                if (response.ok) throw err;
+                if (isOk) throw err;
                 throw new Error(`${response.statusText} (${response.status})`);
             }
         }
 
-        if (!response.ok) {
+        if (!isOk) {
             logger.error("Error from server:", json);
-            if (response.headers.has("dpop-nonce")) {
+            if (handleDpopNonce && response.headers?.has("dpop-nonce")) {
                 const nonce = response.headers.get("dpop-nonce") as string;
                 throw new ErrorDPoPNonce(nonce, `${JSON.stringify(json)}`);
             }
-            if (json.error) {
+            if (json && typeof json === "object" && !Array.isArray(json) && typeof json.error === "string" && json.error) {
                 throw new ErrorResponse(json, body);
             }
             throw new Error(`${response.statusText} (${response.status}): ${JSON.stringify(json)}`);
         }
 
-        return json;
+        const dpopNonce = response.headers?.get("dpop-nonce");
+        if (dpopNonce && onDpopNonce) {
+            await onDpopNonce(dpopNonce);
+        }
+
+        return json as Record<string, unknown>;
     }
 
     private _appendExtraHeaders(

@@ -170,6 +170,14 @@ export interface OidcClientSettings {
      * If the IDP supports default scopes, this setting will ignore the scopes property passed to the config. (Default: false)
      */
     omitScopeWhenRequesting?: boolean;
+
+    /**
+     * Controls whether Pushed Authorization Requests (RFC 9126) are used.
+     * When `undefined` (default), PAR is used only if discovery metadata sets `require_pushed_authorization_requests: true`.
+     * When `true`, PAR is always required (fails closed if `pushed_authorization_request_endpoint` is unavailable).
+     * When `false`, PAR is disabled (throws if discovery metadata sets `require_pushed_authorization_requests: true`).
+     */
+    usePushedAuthorizationRequests?: boolean;
 }
 
 /**
@@ -225,6 +233,7 @@ export class OidcClientSettingsStore {
     public readonly refreshTokenAllowedScope: string | undefined;
     public readonly disablePKCE: boolean;
     public readonly requestTimeoutInSeconds: number | undefined;
+    public readonly usePushedAuthorizationRequests?: boolean;
 
     public constructor({
         // metadata related
@@ -254,6 +263,7 @@ export class OidcClientSettingsStore {
         extraHeaders = {},
         dpop,
         omitScopeWhenRequesting = false,
+        usePushedAuthorizationRequests,
     }: OidcClientSettings) {
 
         this.authority = authority;
@@ -296,6 +306,7 @@ export class OidcClientSettingsStore {
         this.staleStateAgeInSeconds = staleStateAgeInSeconds;
         this.mergeClaimsStrategy = mergeClaimsStrategy;
         this.omitScopeWhenRequesting = omitScopeWhenRequesting;
+        this.usePushedAuthorizationRequests = usePushedAuthorizationRequests;
         this.disablePKCE = !!disablePKCE;
         this.revokeTokenAdditionalContentTypes = revokeTokenAdditionalContentTypes;
 

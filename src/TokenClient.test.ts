@@ -465,4 +465,214 @@ describe("TokenClient", () => {
             );
         });
     });
+
+    describe("pushAuthorizationRequest", () => {
+        it("should send public client PAR POST with client_id and all params without Authorization header", async () => {
+            // arrange
+            vi.spyOn(subject["_metadataService"], "getPushedAuthorizationRequestEndpoint")
+                .mockResolvedValue("http://sts/par");
+            const postFormMock = vi.spyOn(subject["_jsonService"], "postForm")
+                .mockResolvedValue({
+                    request_uri: "opaque-request-handle-123",
+                    expires_in: 90,
+                });
+
+            const inputParams = new URLSearchParams({
+                client_id: "client_id",
+                redirect_uri: "http://app/cb",
+                response_type: "code",
+                scope: "openid profile",
+                state: "state-1",
+                code_challenge: "challenge-1",
+                code_challenge_method: "S256",
+            });
+
+            // act
+            const result = await subject.pushAuthorizationRequest(inputParams);
+
+            // assert
+            expect(result).toEqual({
+                request_uri: "opaque-request-handle-123",
+                expires_in: 90,
+            });
+            expect(postFormMock).toHaveBeenCalledWith(
+                "http://sts/par",
+                expect.objectContaining({
+                    body: expect.any(URLSearchParams),
+                    basicAuth: undefined,
+                }),
+            );
+            const sentBody = postFormMock.mock.calls[0][1].body;
+            expect(sentBody.getAll("client_id")).toEqual(["client_id"]);
+            expect(sentBody.has("client_secret")).toBe(false);
+            expect(sentBody.get("code_challenge")).toBe("challenge-1");
+            expect(sentBody.get("state")).toBe("state-1");
+        });
+
+        it("should send single client_id and client_secret in body when using client_secret_post", async () => {
+            // arrange
+            settings.client_authentication = "client_secret_post";
+            settings.client_secret = "client_secret";
+            subject = new TokenClient(new OidcClientSettingsStore(settings), metadataService);
+            vi.spyOn(subject["_metadataService"], "getPushedAuthorizationRequestEndpoint")
+                .mockResolvedValue("http://sts/par");
+            const postFormMock = vi.spyOn(subject["_jsonService"], "postForm")
+                .mockResolvedValue({
+                    request_uri: "urn:ietf:params:oauth:request_uri:abc",
+                    expires_in: 60,
+                });
+
+            const inputParams = new URLSearchParams({
+                client_id: "client_id",
+                response_type: "code",
+            });
+
+            // act
+            await subject.pushAuthorizationRequest(inputParams);
+
+            // assert
+            const sentOpts = postFormMock.mock.calls[0][1];
+            expect(sentOpts.basicAuth).toBeUndefined();
+            expect(sentOpts.body.getAll("client_id")).toEqual(["client_id"]);
+            expect(sentOpts.body.getAll("client_secret")).toEqual(["client_secret"]);
+            // Caller params are not mutated with client_secret
+            expect(inputParams.has("client_secret")).toBe(false);
+        });
+
+        it("should send Basic Authorization header AND keep client_id in body while omitting client_secret from body for client_secret_basic", async () => {
+            // arrange
+            settings.client_authentication = "client_secret_basic";
+            settings.client_secret = "client_secret";
+            subject = new TokenClient(new OidcClientSettingsStore(settings), metadataService);
+            vi.spyOn(subject["_metadataService"], "getPushedAuthorizationRequestEndpoint")
+                .mockResolvedValue("http://sts/par");
+            const postFormMock = vi.spyOn(subject["_jsonService"], "postForm")
+                .mockResolvedValue({
+                    request_uri: "urn:ietf:params:oauth:request_uri:basic",
+                    expires_in: 60,
+                });
+            const generateBasicAuthSpy = vi.spyOn(CryptoUtils, "generateBasicAuth");
+
+            const inputParams = new URLSearchParams({
+                client_id: "client_id",
+                redirect_uri: "http://app/cb",
+                response_type: "code",
+            });
+
+            // act
+            await subject.pushAuthorizationRequest(inputParams);
+
+            // assert
+            expect(generateBasicAuthSpy).toHaveBeenCalledWith("client_id", "client_secret");
+            const sentOpts = postFormMock.mock.calls[0][1];
+            expect(sentOpts.basicAuth).toBe("Y2xpZW50X2lkOmNsaWVudF9zZWNyZXQ=");
+            expect(sentOpts.body.getAll("client_id")).toEqual(["client_id"]);
+            expect(sentOpts.body.has("client_secret")).toBe(false);
+        });
+
+        it("should preserve repeated multi-value resource keys in form body", async () => {
+            // arrange
+            vi.spyOn(subject["_metadataService"], "getPushedAuthorizationRequestEndpoint")
+                .mockResolvedValue("http://sts/par");
+            const postFormMock = vi.spyOn(subject["_jsonService"], "postForm")
+                .mockResolvedValue({
+                    request_uri: "urn:ietf:params:oauth:request_uri:res",
+                    expires_in: 60,
+                });
+
+            const inputParams = new URLSearchParams();
+            inputParams.append("client_id", "client_id");
+            inputParams.append("resource", "urn:a");
+            inputParams.append("resource", "urn:b");
+
+            // act
+            await subject.pushAuthorizationRequest(inputParams);
+
+            // assert
+            const sentBody = postFormMock.mock.calls[0][1].body;
+            expect(sentBody.getAll("resource")).toEqual(["urn:a", "urn:b"]);
+        });
+
+        it("should reject if request_uri is present in form params", async () => {
+            // arrange
+            const inputParams = new URLSearchParams({
+                client_id: "client_id",
+                request_uri: "urn:ietf:params:oauth:request_uri:forbidden",
+            });
+
+            // act & assert
+            await expect(subject.pushAuthorizationRequest(inputParams))
+                .rejects.toThrow(/request_uri/);
+        });
+
+        it.each([
+            { label: "null payload", payload: null },
+            { label: "array payload", payload: [] },
+            { label: "missing request_uri", payload: { expires_in: 60 } },
+            { label: "empty request_uri", payload: { request_uri: "   ", expires_in: 60 } },
+            { label: "non-string request_uri", payload: { request_uri: 123, expires_in: 60 } },
+            { label: "missing expires_in", payload: { request_uri: "urn:req:1" } },
+            { label: "zero expires_in", payload: { request_uri: "urn:req:1", expires_in: 0 } },
+            { label: "negative expires_in", payload: { request_uri: "urn:req:1", expires_in: -1 } },
+            { label: "fractional expires_in (60.5)", payload: { request_uri: "urn:req:1", expires_in: 60.5 } },
+            { label: "fractional expires_in (0.5)", payload: { request_uri: "urn:req:1", expires_in: 0.5 } },
+            { label: "Infinity expires_in", payload: { request_uri: "urn:req:1", expires_in: Number.POSITIVE_INFINITY } },
+            { label: "NaN expires_in", payload: { request_uri: "urn:req:1", expires_in: Number.NaN } },
+            { label: "string expires_in", payload: { request_uri: "urn:req:1", expires_in: "60" } },
+        ])("should reject malformed PAR response ($label)", async ({ payload }) => {
+            // arrange
+            vi.spyOn(subject["_metadataService"], "getPushedAuthorizationRequestEndpoint")
+                .mockResolvedValue("http://sts/par");
+            vi.spyOn(subject["_jsonService"], "postForm")
+                .mockResolvedValue(payload as unknown as Record<string, unknown>);
+
+            // act & assert
+            await expect(subject.pushAuthorizationRequest(new URLSearchParams({ client_id: "client_id" })))
+                .rejects.toThrow(/Invalid pushed authorization response/);
+        });
+
+        it("should throw descriptive Invalid pushed authorization response error (not TypeError) when 201 JSON body is null", async () => {
+            // arrange
+            vi.spyOn(subject["_metadataService"], "getPushedAuthorizationRequestEndpoint")
+                .mockResolvedValue("http://sts/par");
+            vi.mocked(fetch).mockResolvedValueOnce({
+                status: 201,
+                ok: true,
+                headers: new Headers({ "Content-Type": "application/json" }),
+                text: () => Promise.resolve("null"),
+            } as Response);
+
+            // act
+            let caught: unknown;
+            try {
+                await subject.pushAuthorizationRequest(new URLSearchParams({ client_id: "client_id" }));
+            } catch (err) {
+                caught = err;
+            }
+
+            // assert
+            expect(caught).toBeInstanceOf(Error);
+            expect(caught).not.toBeInstanceOf(TypeError);
+            expect((caught as Error).message).toMatch(/Invalid pushed authorization response/);
+        });
+
+        it("should reject non-integer expires_in with positive integer message when 201 JSON body has float expires_in", async () => {
+            // arrange
+            vi.spyOn(subject["_metadataService"], "getPushedAuthorizationRequestEndpoint")
+                .mockResolvedValue("http://sts/par");
+            vi.mocked(fetch).mockResolvedValueOnce({
+                status: 201,
+                ok: true,
+                headers: new Headers({ "Content-Type": "application/json" }),
+                text: () => Promise.resolve(JSON.stringify({
+                    request_uri: "urn:ietf:params:oauth:request_uri:float",
+                    expires_in: 12.34,
+                })),
+            } as Response);
+
+            // act & assert
+            await expect(subject.pushAuthorizationRequest(new URLSearchParams({ client_id: "client_id" })))
+                .rejects.toThrow("Invalid pushed authorization response: expires_in must be a positive integer");
+        });
+    });
 });
